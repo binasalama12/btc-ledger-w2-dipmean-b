@@ -1,220 +1,263 @@
-// BTC Ledger bot — variant w2 "DipMean-B"
+// DipMean-B — BTC Ledger bot, variant w2.
 //
 // Idea in plain language:
-//   This is a deeper, more patient version of a dip-buying bot. For every
-//   asset it remembers the last 96 closes and only buys when the price has
-//   fallen at least 2% below the average of those closes — a dip that is
-//   deep enough to be more than ordinary noise. The position is fairly
-//   large (45% of total equity) because the entry signal is rare.
+//   * For each asset, keep the mean of the last 96 closes. When we hold
+//     nothing of an asset and its price closes at least 2% below that
+//     mean, the asset looks "dipped" relative to its recent range, so we
+//     buy with 45% of total account equity.
+//   * While holding, we follow the best close seen since entry. The exit
+//     is a trailing stop: normally 4% under that best close, but once the
+//     best close is 7% or more above the entry price the stop tightens
+//     to 2.5%, locking in more of the profit. A close at or below the
+//     stop sells the whole position.
+//   * Account guard: if mirrored equity ever falls more than 2.8% below
+//     its peak, we sell everything and never trade again. Capital
+//     preservation beats squeezing out one more dip.
 //
-//   The exit is a trailing stop measured from the best close seen since
-//   entry. At first the stop is wide (4% below the best close) so a fresh
-//   position has room to recover. Once the trade has worked and the best
-//   close is 7% or more above the entry close, the stop tightens to 2.5%
-//   so a good part of the gain is locked in instead of given back.
-//
-//   On top of that there is an account-level guard: if the total equity
-//   (mirrored internally, exactly like the ledger scores it) ever falls
-//   more than 2.8% below its peak, everything is sold and the bot never
-//   trades again. That keeps the worst drawdown — which the score is
-//   multiplied by — small.
-//
-// The bot keeps an exact integer mirror of its account (bigint pBTC
-// everywhere) so position sizing and the equity guard use the same
-// numbers the real ledger will use.
+// The bot keeps an exact bigint mirror of the grader's ledger so that
+// position sizes are computed from the same equity, fees and fill
+// prices the grader will use: orders are sized at decision time, fill
+// at the next candle's open of the same asset, cost a 0.3% fee, and
+// lapse if that asset skips the next step.
 
-import { createInterface } from 'node:readline';
+import { createInterface } from "node:readline";
 
-// ---- fixed strategy parameters -------------------------------------------
-const WINDOW = 96; // closes kept per asset for the trailing mean
-const DIP_NUM = 98n; // buy at or below mean * 98/100  (a 2.0% dip)
-const DIP_DEN = 100n;
-const BUY_PCT = 45; // percent of total equity spent on one entry
-const STOP_WIDE = 40n; // initial trailing stop: 4.0% below the best close
-const STOP_TIGHT = 25n; // tightened trailing stop: 2.5% below the best close
-const LOCK_TRIGGER = 107n; // tighten once best close >= entry close * 107/100
-const GUARD_NUM = 972n; // guard trips below peak equity * 972/1000 (-2.8%)
-const GUARD_DEN = 1000n;
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
 
-// ---- ledger constants ------------------------------------------------------
-const ONE = 1_000_000_000_000n; // starting BTC balance, in pBTC
-const SCALE = 1_000_000_000_000n; // quantities are counted in 10^-12 units
-const FEE_NUM = 9970n; // 0.3% fee: fills keep 9970/10000 of the value
+const ONE: bigint = 1_000_000_000_000n; // starting BTC balance, in pBTC
+const UNIT: bigint = 1_000_000_000_000n; // quantities are counted in 1e-12 units
+const FEE_NUM = 9970n; // fills keep 99.70% (0.3% fee)
 const FEE_DEN = 10000n;
 
-// Marked value of a position, using the ledger's own rounding.
-function valueOf(qty: bigint, price: bigint): bigint {
-  return (qty * price) / SCALE;
-}
+const MEAN_WINDOW = 96; // trailing closes in the reference mean
+const DIP_FRACTION = 0.02; // buy when close <= mean * (1 - DIP_FRACTION)
+const BUY_PCT = 45; // percent of total equity spent on a dip entry
+const SELL_PCT = 100; // exits always close the whole position
 
-// ---- per-asset state -------------------------------------------------------
-type Pending =
-  | { kind: 'buy'; step: number; spend: bigint; entryClose: bigint }
-  | { kind: 'sell'; step: number; qty: bigint };
+const STOP_WIDE = 0.04; // trailing stop width before the profit lock arms
+const STOP_TIGHT = 0.025; // trailing stop width once the lock is armed
+const LOCK_GAIN = 0.07; // best close >= entry * (1 + LOCK_GAIN) arms the lock
+
+const GUARD_DRAWDOWN = 0.028; // equity down >2.8% from peak -> halt forever
+
+// ---------------------------------------------------------------------------
+// Mirror state
+// ---------------------------------------------------------------------------
+
+type PendingOrder =
+  | { side: "buy"; spend: bigint; step: number }
+  | { side: "sell"; qty: bigint; step: number };
 
 interface AssetState {
-  closes: bigint[]; // last WINDOW closes, oldest first
-  mark: bigint; // latest close seen for this asset (0 before the first)
-  qty: bigint; // units currently held
-  pending: Pending | null; // order waiting to fill at the next candle
-  entryClose: bigint; // close that triggered the current position's entry
-  bestClose: bigint; // best close since entry (for the trailing stop)
+  closes: number[]; // every close seen, as a plain number for mean/stop maths
+  mark: bigint; // latest close (pBTC), used to value the position
+  qty: bigint; // held quantity, in 1e-12 units
+  pending: PendingOrder | null; // at most one open order per asset
+  entryPrice: number; // open price the current position filled at (0 = flat)
+  bestClose: number; // highest close since entry
 }
 
-function freshAsset(): AssetState {
-  return { closes: [], mark: 0n, qty: 0n, pending: null, entryClose: 0n, bestClose: 0n };
+function newAsset(): AssetState {
+  return { closes: [], mark: 0n, qty: 0n, pending: null, entryPrice: 0, bestClose: 0 };
 }
 
 const assets = new Map<string, AssetState>();
-let balance: bigint = ONE; // BTC balance; pending buys only reserve against it
+let btcBalance: bigint = ONE;
+let stepIndex = -1; // index of the current step (distinct t values, from 0)
+let lastT: string | null = null;
 let peakEquity: bigint = ONE;
-let guardTripped = false; // once true: sell everything, never trade again
+let halted = false; // true once the account guard has fired
 
-let lastT: number | null = null;
-let stepIndex = -1; // distinct t values, counted in arrival order
-
-function stateOf(name: string): AssetState {
+function stateFor(name: string): AssetState {
   let s = assets.get(name);
   if (!s) {
-    s = freshAsset();
+    s = newAsset();
     assets.set(name, s);
   }
   return s;
 }
 
-// Total mirrored equity: BTC plus every position at its latest close.
-function equity(): bigint {
-  let total = balance;
+// Position value in pBTC, exactly as the ledger computes it.
+function valueOf(qty: bigint, price: bigint): bigint {
+  return (qty * price) / UNIT;
+}
+
+// Total mirrored equity: cash plus every position at its latest close.
+function totalEquity(): bigint {
+  let total = btcBalance;
   for (const s of assets.values()) {
     if (s.qty > 0n && s.mark > 0n) total += valueOf(s.qty, s.mark);
   }
   return total;
 }
 
-// BTC already promised to buys that have not filled yet.
-function reservedSpends(): bigint {
-  let total = 0n;
+// BTC already committed to buy orders that have not filled yet.
+function reservedSpends(except: AssetState): bigint {
+  let reserved = 0n;
   for (const s of assets.values()) {
-    if (s.pending && s.pending.kind === 'buy') total += s.pending.spend;
+    if (s !== except && s.pending?.side === "buy") reserved += s.pending.spend;
   }
-  return total;
+  return reserved;
 }
 
-// Settle this asset's pending order against the candle that just arrived.
-// An order fills only at the open of the very next step; a larger gap
-// means the asset had no candle then and the order has lapsed.
-function settle(s: AssetState, open: bigint): void {
-  if (!s.pending) return;
-  const order = s.pending;
-  s.pending = null;
-  if (stepIndex !== order.step + 1) return; // lapsed, never fills
+// ---------------------------------------------------------------------------
+// Settlement: apply (or lapse) the pending order for one asset at the open
+// of the candle that just arrived.
+// ---------------------------------------------------------------------------
 
-  if (order.kind === 'buy') {
-    const net = (order.spend * FEE_NUM) / FEE_DEN;
-    const bought = (net * SCALE) / open;
-    balance -= order.spend; // the BTC leaves only now, at the fill
-    s.qty += bought;
-    s.entryClose = order.entryClose;
-    s.bestClose = order.entryClose;
+function settle(s: AssetState, open: bigint): void {
+  const order = s.pending;
+  if (!order) return;
+
+  if (order.step !== stepIndex - 1) {
+    // The candle right after the decision did not carry this asset (or
+    // this is not that candle at all): the order lapses, never fills.
+    s.pending = null;
+    return;
+  }
+
+  s.pending = null;
+  if (order.side === "buy") {
+    // Fee comes off the spend first, then convert to a quantity at open.
+    const afterFee = (order.spend * FEE_NUM) / FEE_DEN;
+    const qty = (afterFee * UNIT) / open;
+    btcBalance -= order.spend;
+    s.qty += qty;
+    // The profit lock is measured from the entry *close*: the first
+    // close printed while we hold the position. That close is only
+    // known once the fill candle's line is fully read, so mark the
+    // anchor as unset (-1) here; the main loop fixes it below.
+    s.entryPrice = -1;
+    s.bestClose = 0;
   } else {
     const proceeds = (valueOf(order.qty, open) * FEE_NUM) / FEE_DEN;
-    balance += proceeds;
+    btcBalance += proceeds;
     s.qty -= order.qty;
     if (s.qty <= 0n) {
       s.qty = 0n;
-      s.entryClose = 0n;
-      s.bestClose = 0n;
+      s.entryPrice = 0;
+      s.bestClose = 0;
     }
   }
 }
 
-// Record a sell order for pct% of total equity, mirroring the ledger's
-// quantity formula; a large enough amount simply sells the whole position.
-function placeSell(s: AssetState, pct: number): string {
-  const amount = ((equity() * BigInt(pct)) / 100n) * SCALE / s.mark;
-  const sellQty = amount >= s.qty ? s.qty : amount;
-  if (sellQty <= 0n) return '{"action":"hold"}';
-  s.pending = { kind: 'sell', step: stepIndex, qty: sellQty };
-  return `{"action":"sell","pct":${pct}}`;
-}
+// ---------------------------------------------------------------------------
+// Order placement helpers. Each returns the JSON decision for this line.
+// ---------------------------------------------------------------------------
 
-// Decide what to do for one incoming candle line.
-function decide(name: string, t: number, open: bigint, close: bigint): string {
-  // Steps are distinct t values in arrival order.
-  if (lastT === null || t !== lastT) {
-    stepIndex += 1;
-    lastT = t;
-  }
-
-  const s = stateOf(name);
-  settle(s, open);
-
-  // From here on, this candle is the asset's latest information.
-  s.mark = close;
-  s.closes.push(close);
-  if (s.closes.length > WINDOW) s.closes.shift();
-  if (s.qty > 0n && close > s.bestClose) s.bestClose = close;
-
-  // Account guard: track the equity peak, trip once it is broken.
-  const eq = equity();
-  if (eq > peakEquity) peakEquity = eq;
-  if (!guardTripped && eq * GUARD_DEN < peakEquity * GUARD_NUM) {
-    guardTripped = true;
-  }
-
-  // While an order for this asset is still waiting, do nothing more.
-  if (s.pending) return '{"action":"hold"}';
-
-  // After the guard trips the only remaining job is getting out.
-  if (guardTripped) {
-    if (s.qty > 0n) return placeSell(s, 100);
+function placeBuy(s: AssetState): string {
+  const equity = totalEquity();
+  const spend = (equity * BigInt(BUY_PCT)) / 100n;
+  // The ledger rejects a buy whose spend exceeds cash minus the spends
+  // of other buys still waiting to fill; skip rather than desync.
+  if (spend <= 0n || spend > btcBalance - reservedSpends(s)) {
     return '{"action":"hold"}';
   }
-
-  // Holding a position: check the trailing stop. The stop distance is
-  // wide until the trade has proven itself, then it tightens.
-  if (s.qty > 0n) {
-    const locked = s.bestClose * 100n >= s.entryClose * LOCK_TRIGGER;
-    const stop = locked ? STOP_TIGHT : STOP_WIDE;
-    if (close * 1000n <= s.bestClose * (1000n - stop)) {
-      return placeSell(s, 100);
-    }
-    return '{"action":"hold"}';
-  }
-
-  // Flat: look for a deep dip below the trailing mean. The comparison is
-  // kept in exact integer form: close <= (sum / WINDOW) * 98/100.
-  if (s.closes.length < WINDOW) return '{"action":"hold"}';
-  let sum = 0n;
-  for (const c of s.closes) sum += c;
-  const dipped = close * BigInt(WINDOW) * DIP_DEN <= sum * DIP_NUM;
-  if (!dipped) return '{"action":"hold"}';
-
-  // Size the buy off mirrored equity, and respect BTC that is already
-  // reserved by other assets' pending buys.
-  const spend = (equity() * BigInt(BUY_PCT)) / 100n;
-  if (spend <= 0n) return '{"action":"hold"}';
-  if (spend > balance - reservedSpends()) return '{"action":"hold"}';
-  s.pending = { kind: 'buy', step: stepIndex, spend, entryClose: close };
+  s.pending = { side: "buy", spend, step: stepIndex };
   return `{"action":"buy","pct":${BUY_PCT}}`;
 }
 
-// ---- line protocol ---------------------------------------------------------
+function placeSellAll(s: AssetState): string {
+  const equity = totalEquity();
+  const closePrice = s.mark;
+  if (s.qty <= 0n || closePrice <= 0n) return '{"action":"hold"}';
+  // Mirror the ledger's sell sizing: pct of equity converted at the
+  // latest close; if that reaches the whole position, sell it all.
+  let amount = ((equity * BigInt(SELL_PCT)) / 100n) * UNIT / closePrice;
+  if (amount >= s.qty) amount = s.qty;
+  if (amount <= 0n) return '{"action":"hold"}';
+  s.pending = { side: "sell", qty: amount, step: stepIndex };
+  return `{"action":"sell","pct":${SELL_PCT}}`;
+}
+
+// ---------------------------------------------------------------------------
+// Strategy decision for one candle line (after settlement + mark update).
+// ---------------------------------------------------------------------------
+
+function decide(s: AssetState, closeNumber: number): string {
+  // Account guard: measure equity against its peak on every line. Once
+  // it fires we only ever sell; the flag is never cleared.
+  const equity = totalEquity();
+  if (equity > peakEquity) peakEquity = equity;
+  if (!halted && peakEquity > 0n) {
+    const drop = Number(peakEquity - equity) / Number(peakEquity);
+    if (drop > GUARD_DRAWDOWN) halted = true;
+  }
+  if (halted) {
+    if (s.qty > 0n && !s.pending) return placeSellAll(s);
+    return '{"action":"hold"}';
+  }
+
+  // One pending order per asset: while one is open, do nothing.
+  if (s.pending) return '{"action":"hold"}';
+
+  if (s.qty > 0n) {
+    // Trailing stop from the best close since entry. The stop tightens
+    // once the trade has run far enough for the profit lock to arm.
+    if (closeNumber > s.bestClose) s.bestClose = closeNumber;
+    const lockArmed = s.entryPrice > 0 && s.bestClose >= s.entryPrice * (1 + LOCK_GAIN);
+    const width = lockArmed ? STOP_TIGHT : STOP_WIDE;
+    const stopPrice = s.bestClose * (1 - width);
+    if (closeNumber <= stopPrice) return placeSellAll(s);
+    return '{"action":"hold"}';
+  }
+
+  // Flat: dip entry against the trailing 96-close mean. We need the full
+  // window so the mean describes a real range, not the opening steps.
+  if (s.closes.length >= MEAN_WINDOW) {
+    const window = s.closes.slice(-MEAN_WINDOW);
+    let sum = 0;
+    for (const c of window) sum += c;
+    const mean = sum / MEAN_WINDOW;
+    if (closeNumber <= mean * (1 - DIP_FRACTION)) return placeBuy(s);
+  }
+  return '{"action":"hold"}';
+}
+
+// ---------------------------------------------------------------------------
+// Main loop: one JSON candle line in, exactly one JSON decision line out.
+// ---------------------------------------------------------------------------
+
 const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
 
 for await (const line of rl) {
-  if (line.trim().length === 0) continue;
-  const candle = JSON.parse(line) as {
+  const trimmed = line.trim();
+  if (!trimmed) continue;
+
+  const candle = JSON.parse(trimmed) as {
     asset: string;
     t: number;
     open: string;
     close: string;
   };
-  const answer = decide(
-    candle.asset,
-    candle.t,
-    BigInt(candle.open),
-    BigInt(candle.close),
-  );
-  process.stdout.write(answer + '\n');
+
+  // Steps are distinct t values in arrival order.
+  const tKey = String(candle.t);
+  if (tKey !== lastT) {
+    stepIndex += 1;
+    lastT = tKey;
+  }
+
+  const s = stateFor(candle.asset);
+  const open = BigInt(candle.open);
+  const close = BigInt(candle.close);
+
+  // Fills happen at this step's open, before this step's decision.
+  settle(s, open);
+
+  // Now record the new mark and close, then decide.
+  s.mark = close;
+  const closeNumber = Number(close);
+  s.closes.push(closeNumber);
+
+  // If a buy filled at this candle's open, its close is the entry
+  // anchor: seed both the entry price and the trailing best with it.
+  if (s.qty > 0n && s.entryPrice < 0) {
+    s.entryPrice = closeNumber;
+    s.bestClose = closeNumber;
+  }
+
+  console.log(decide(s, closeNumber));
 }
